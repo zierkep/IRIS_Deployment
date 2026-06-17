@@ -1,0 +1,186 @@
+Pre-Flight: Set Shell Variables
+Run these at the start of every session before anything else:
+bashRG="rg-dfir-iris"
+LOCATION="eastus"
+VNET="vnet-dfir-iris"
+SUBNET="snet-iris"
+SUBNET_BASTION="AzureBastionSubnet"
+NSG="nsg-iris"
+INTERNAL_CIDR="10.0.0.0/8"
+BASTION_NAME="bastion-dfir-iris"
+BASTION_IP="pip-bastion-dfir-iris"
+VM_NAME="vm-iris"
+VM_SIZE="Standard_D4s_v4"
+ADMIN_USER="irisadmin"
+DATA_DISK_NAME="disk-iris-data"
+
+Step 2 — Network Setup
+bashaz group create --name $RG --location $LOCATION
+
+az network vnet create \
+  --resource-group $RG \
+  --name $VNET \
+  --address-prefix 10.10.0.0/16 \
+  --subnet-name $SUBNET \
+  --subnet-prefix 10.10.1.0/24
+
+az network vnet subnet create \
+  --resource-group $RG \
+  --vnet-name $VNET \
+  --name $SUBNET_BASTION \
+  --address-prefix 10.10.2.0/26
+
+az network nsg create --resource-group $RG --name $NSG
+
+az network nsg rule create \
+  --resource-group $RG --nsg-name $NSG \
+  --name Allow-HTTPS-Internal --priority 100 \
+  --direction Inbound --access Allow --protocol Tcp \
+  --source-address-prefixes $INTERNAL_CIDR \
+  --source-port-ranges '*' \
+  --destination-address-prefixes '*' \
+  --destination-port-ranges 443
+
+az network nsg rule create \
+  --resource-group $RG --nsg-name $NSG \
+  --name Allow-SSH-Bastion --priority 110 \
+  --direction Inbound --access Allow --protocol Tcp \
+  --source-address-prefixes 10.10.2.0/26 \
+  --source-port-ranges '*' \
+  --destination-address-prefixes '*' \
+  --destination-port-ranges 22
+
+az network nsg rule create \
+  --resource-group $RG --nsg-name $NSG \
+  --name Deny-All-Inbound --priority 4096 \
+  --direction Inbound --access Deny --protocol '*' \
+  --source-address-prefixes '*' --source-port-ranges '*' \
+  --destination-address-prefixes '*' --destination-port-ranges '*'
+
+az network vnet subnet update \
+  --resource-group $RG --vnet-name $VNET \
+  --name $SUBNET --network-security-group $NSG
+
+az network public-ip create \
+  --resource-group $RG --name $BASTION_IP \
+  --sku Standard --location $LOCATION
+
+az network bastion create \
+  --resource-group $RG --name $BASTION_NAME \
+  --public-ip-address $BASTION_IP \
+  --vnet-name $VNET --location $LOCATION
+
+# Upgrade Bastion to Standard and enable native client
+az network bastion update \
+  --name $BASTION_NAME --resource-group $RG \
+  --sku Standard --enable-tunneling true
+
+Step 3 — Compute Provisioning
+bash# Check SKU availability if needed
+az vm list-skus --location $LOCATION --size Standard_D4 --output table
+
+az vm create \
+  --resource-group $RG \
+  --name $VM_NAME \
+  --image Ubuntu2204 \
+  --size $VM_SIZE \
+  --admin-username $ADMIN_USER \
+  --generate-ssh-keys \
+  --vnet-name $VNET \
+  --subnet $SUBNET \
+  --public-ip-address "" \
+  --nsg "" \
+  --os-disk-size-gb 64 \
+  --os-disk-delete-option Delete
+
+az vm disk attach \
+  --resource-group $RG \
+  --vm-name $VM_NAME \
+  --name $DATA_DISK_NAME \
+  --size-gb 128 \
+  --sku Premium_LRS \
+  --new
+
+az vm extension set \
+  --resource-group $RG \
+  --vm-name $VM_NAME \
+  --name AzureMonitorLinuxAgent \
+  --publisher Microsoft.Azure.Monitor \
+  --enable-auto-upgrade true
+Connect via Bastion:
+bashaz network bastion ssh \
+  --name $BASTION_NAME \
+  --resource-group $RG \
+  --target-resource-id $(az vm show -g $RG -n $VM_NAME --query id -o tsv) \
+  --auth-type ssh-key \
+  --username $ADMIN_USER \
+  --ssh-key ~/.ssh/id_rsa
+Mount the data disk (run inside VM):
+bashlsblk  # confirm disk name — likely nvme1n1 at 128GB
+sudo mkdir -p /data
+sudo mkfs.ext4 /dev/nvme1n1
+sudo mount /dev/nvme1n1 /data
+echo '/dev/nvme1n1 /data ext4 defaults,nofail 0 2' | sudo tee -a /etc/fstab
+df -h /data
+
+Step 4 — Hardening and Docker Install
+bashsudo apt update && sudo apt upgrade -y
+sudo apt remove -y docker docker-engine docker.io containerd runc
+sudo apt install -y ca-certificates curl gnupg git
+
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+
+echo \
+  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
+  $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
+  sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+sudo apt update
+sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker $(whoami)
+sudo systemctl enable --now docker
+Log out and reconnect, then:
+bashdocker --version
+docker compose version
+
+sudo apt install -y unattended-upgrades
+sudo dpkg-reconfigure --priority=low unattended-upgrades
+
+sudo sed -i 's/#PasswordAuthentication yes/PasswordAuthentication no/' /etc/ssh/sshd_config
+sudo sed -i 's/#PermitRootLogin prohibit-password/PermitRootLogin no/' /etc/ssh/sshd_config
+sudo systemctl restart sshd
+
+Step 6 — IRIS Deployment
+bashgit clone https://github.com/dfir-iris/iris-web.git
+cd iris-web
+git checkout v2.4.27
+cp .env.model .env
+
+# Generate secrets
+openssl rand -hex 32  # IRIS_SECRET_KEY
+openssl rand -hex 32  # IRIS_SECURITY_PASSWORD_SALT
+
+nano .env
+Key .env fields — use alphanumeric-only passwords (no @, :, /, #):
+
+POSTGRES_PASSWORD
+IRIS_SECRET_KEY
+IRIS_SECURITY_PASSWORD_SALT
+IRIS_ADM_USERNAME / IRIS_ADM_EMAIL
+
+bashdocker compose pull
+docker compose up -d
+docker compose ps
+docker compose logs app | grep create_safe_admin
+
+Accessing IRIS
+Run from your local terminal (not inside the VM):
+bashaz network bastion tunnel \
+  --name $BASTION_NAME \
+  --resource-group $RG \
+  --target-resource-id $(az vm show -g $RG -n $VM_NAME --query id -o tsv) \
+  --resource-port 443 \
+  --port 8443
+Then browse to https://localhost:8443 and log in with administrator and the password from the logs.
